@@ -16,6 +16,8 @@ import {
   vi,
 } from "vite-plus/test";
 
+import * as NodeVM from "node:vm";
+
 import * as ServerBrowserPage from "./ServerBrowserPage.ts";
 import { SessionControl } from "./SessionControl.ts";
 
@@ -326,6 +328,25 @@ describe("server browser element refs", () => {
     expect(tree).toContain('/url: "\\"data:text/plain,relative"');
   });
 
+  it("only revokes Stagehand refs for a detached frame when the snapshot included frames", async () => {
+    for (const includeIframes of [false, true]) {
+      await page.setContent("<input><iframe></iframe>");
+      const tree = await ServerBrowserPage.stagehandTree(
+        page,
+        cdp,
+        includeIframes,
+        async () => "[1-3] textbox",
+      );
+      const ref = tree.slice(1, tree.indexOf("]"));
+      const detached = page.waitForEvent("framedetached");
+      await page.locator("iframe").evaluate((frame) => frame.remove());
+      await detached;
+      const resolve = () => ServerBrowserPage.resolveSnapshotRef(page, ref);
+      if (includeIframes) expect(resolve).toThrow(/stale/);
+      else expect(resolve()).toBe("1-3");
+    }
+  });
+
   it("revokes refs after navigation even when labels are identical", async () => {
     await page.goto("data:text/html,<button>continue</button>");
     const locator = buttonLocator((await takeSnapshot()).accessibilityTree, "continue");
@@ -578,5 +599,76 @@ describe("server browser click", () => {
       y: 10,
     });
     expect(clicks).toHaveLength(1);
+  });
+});
+
+describe("recording encoder cursor", () => {
+  it("glides the agent cursor to its target and rings the click on arrival", async () => {
+    let now = 0;
+    const drawn: Array<{
+      readonly at: number;
+      readonly kind: "cursor" | "ring";
+      readonly x: number;
+    }> = [];
+    const context = {
+      drawImage: () => {},
+      fillRect: () => {},
+      save: () => {},
+      restore: () => {},
+      scale: () => {},
+      fill: () => {},
+      stroke: () => {},
+      beginPath: () => {},
+      translate: (x: number) => drawn.push({ at: now, kind: "cursor", x: x + 2 }),
+      arc: (x: number) => drawn.push({ at: now, kind: "ring", x }),
+    };
+    class FakeRecorder {
+      static isTypeSupported = () => true;
+      stream = { getTracks: () => [] };
+      onstart = () => {};
+      start() {
+        this.onstart();
+      }
+    }
+    const sandbox = NodeVM.createContext({
+      Uint8Array,
+      Blob,
+      Promise,
+      Math,
+      Path2D: function Path2D() {},
+      MediaRecorder: FakeRecorder,
+      performance: { now: () => now },
+      setInterval: () => 0,
+      clearInterval: () => {},
+      createImageBitmap: async () => ({ width: 100, height: 100, close: () => {} }),
+      document: {
+        createElement: () => ({ getContext: () => context, captureStream: () => ({}) }),
+      },
+      window: {} as {
+        __t3Recorder?: {
+          frame(data: string, width: number): Promise<boolean>;
+          cursor(x: number, y: number, click: boolean): void;
+        };
+      },
+    });
+    NodeVM.runInContext(ServerBrowserPage.recordingEncoderScript(30), sandbox);
+    const recorder = sandbox.window.__t3Recorder!;
+    await recorder.frame("", 100);
+    recorder.cursor(0, 0, false);
+    now = 1000;
+    recorder.cursor(80, 0, false);
+    const glide = ServerBrowserPage.RECORDING_CURSOR_GLIDE_MS;
+    const at = (time: number, kind: "cursor" | "ring") =>
+      drawn.findLast((entry) => entry.at === time && entry.kind === kind)?.x;
+
+    now = 1000 + glide / 2;
+    recorder.cursor(80, 0, true);
+    expect(at(now, "cursor")).toBeCloseTo(70);
+    expect(at(now, "ring")).toBeUndefined();
+
+    now = 1000 + glide + 100;
+    recorder.cursor(80, 0, false);
+    expect(at(now, "cursor")).toBe(80);
+    expect(at(now, "ring")).toBe(80);
   });
 });

@@ -102,6 +102,41 @@ describe("searchSettings", () => {
     }
   });
 
+  it("finds settings by the section heading they sit under", () => {
+    const ids = (query: string) => searchSettings(query).map((item) => item.id);
+    expect(ids("creation")).toEqual(
+      expect.arrayContaining([
+        "storage-worktrees-location",
+        "worktree-submodules",
+        "start-from-origin",
+      ]),
+    );
+    expect(ids("confirmations")).toEqual(
+      expect.arrayContaining(["unpin-confirmation", "terminal-close-confirmation"]),
+    );
+  });
+
+  it("shows Stagehand search only when an environment supports configuring it", () => {
+    for (const enabled of [false, true]) {
+      const items = filterAvailableSettingsSearchItems({
+        hasCloudPublicConfig: false,
+        hasEnvironment: true,
+        hasProviderSettingsEnvironment: true,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: false,
+        hasStagehandBrowserEnvironment: enabled,
+      });
+      expect(
+        searchSettings("stagehand", items).some((item) => item.id === "stagehand-browser"),
+      ).toBe(enabled);
+    }
+    expect(getSettingsSearchTargetScope("stagehand-browser")).toMatchObject({
+      scope: "environment",
+      stagehandBrowserOnly: true,
+    });
+  });
+
   it("matches query words across fields and ranks the strongest result first", () => {
     expect(searchSettings("pairing remote", ITEMS).map((item) => item.id)).toEqual([
       "network-access",

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Tests use Node's glob matcher to verify electron-builder exclusions.
+// oxlint-disable effecttsgo/node-builtin-import -- Tests use Node's glob matcher to verify electron-builder exclusions.
 import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 
@@ -554,7 +554,7 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
     }
   });
 
-  it.effect("unpacks target Windows natives while excluding the other architecture", () =>
+  it.effect("unpacks the Chrome extension and target Windows natives", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -578,10 +578,17 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
           yield* fs.writeFileString(nativePath, nativeFile.includes("linux") ? "\x7fELF" : "MZ");
         }
 
+        const extensionManifest =
+          "node_modules/@browserbasehq/stagehand/dist/extension/manifest.json";
+        const extensionPath = path.join(sourceDir, extensionManifest);
+        yield* fs.makeDirectory(path.dirname(extensionPath), { recursive: true });
+        yield* fs.writeFileString(extensionPath, "{}");
+
         const asarPath = path.join(tempDir, "server.asar");
         yield* packWindowsServerAsar({ sourceDir, asarPath, arch: "x64" });
         const unpackedRoot = `${asarPath}.unpacked`;
 
+        assert.isTrue(yield* fs.exists(path.join(unpackedRoot, extensionManifest)));
         assert.isTrue(
           yield* fs.exists(
             path.join(

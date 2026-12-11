@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off - Playwright callbacks run outside the Effect runtime.
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers -- Playwright callbacks run outside the Effect runtime.
 
 import {
   type BrowserRecordingFrameRate,
@@ -104,7 +104,10 @@ const DEFAULT_TIMEOUT_MS = 15_000;
 const TARGET_COUNT_MS = 250;
 const MAX_TARGET_CHARS = 200;
 
-const pageRefs = new WeakMap<Page, { generation: string; refs: Map<string, string> }>();
+const pageRefs = new WeakMap<
+  Page,
+  { generation: string; refs: Map<string, string>; includeIframes: boolean }
+>();
 // A compact runtime namespace prevents old refs from aliasing after a server restart.
 const refNamespace = NodeCrypto.randomUUID().slice(0, 8);
 let snapshotSequence = 0;
@@ -119,15 +122,38 @@ export const invalidateRefs = (page: Page) => {
   }
 };
 
-const refsFor = (page: Page) => {
-  let state = pageRefs.get(page);
-  if (!state) {
-    state = { generation: nextRefGeneration(), refs: new Map<string, string>() };
-    pageRefs.set(page, state);
-    page.on("framenavigated", () => invalidateRefs(page));
-    page.on("framedetached", () => invalidateRefs(page));
+const beginSnapshot = (page: Page, includeIframes = true) => {
+  const existing = pageRefs.get(page);
+  if (existing) {
+    invalidateRefs(page);
+    existing.includeIframes = includeIframes;
+    return existing;
   }
+  const state = {
+    generation: nextRefGeneration(),
+    refs: new Map<string, string>(),
+    includeIframes,
+  };
+  pageRefs.set(page, state);
+  const frameChanged = (frame: Frame) => {
+    if (state.includeIframes || frame === page.mainFrame()) invalidateRefs(page);
+  };
+  page.on("framenavigated", frameChanged);
+  page.on("framedetached", frameChanged);
   return state;
+};
+
+export const resolveSnapshotRef = (page: Page, ref: string | undefined) => {
+  const nativeRef = ref === undefined ? undefined : pageRefs.get(page)?.refs.get(ref);
+  if (nativeRef === undefined) {
+    throw new ServerBrowserOperationError({
+      tag: "PreviewAutomationInvalidSelectorError",
+      message:
+        "This element ref is stale or belongs to another tab. Take a fresh snapshot and use its locator.",
+      detail: { staleRef: true },
+    });
+  }
+  return nativeRef;
 };
 
 const targetLocator = (
@@ -142,16 +168,7 @@ const targetLocator = (
   );
   if (/(?:^|>>)\s*\*?aria-ref\s*=/.test(engines)) {
     const ref = /^\s*aria-ref\s*=\s*(\S+)\s*$/.exec(selector)?.[1];
-    const nativeRef = ref === undefined ? undefined : pageRefs.get(page)?.refs.get(ref);
-    if (nativeRef === undefined) {
-      throw new ServerBrowserOperationError({
-        tag: "PreviewAutomationInvalidSelectorError",
-        message:
-          "This element ref is stale or belongs to another tab. Take a fresh snapshot and use its locator.",
-        detail: { staleRef: true },
-      });
-    }
-    return page.locator(`aria-ref=${nativeRef}`);
+    return page.locator(`aria-ref=${resolveSnapshotRef(page, ref)}`);
   }
   // Playwright's strict locators reject ambiguous controls rather than acting on row one.
   return page.locator(selector);
@@ -480,7 +497,7 @@ const maskTree = (tree: string, dotted: RegExp) =>
     .join("\n");
 
 /** Chromium sizes the capture, so the reported size is read from the PNG header. */
-const pngSize = (base64: string) => {
+export const pngSize = (base64: string) => {
   const header = Buffer.from(base64.slice(0, 32), "base64");
   return { width: header.readUInt32BE(16), height: header.readUInt32BE(20) };
 };
@@ -765,8 +782,7 @@ const capture = async (
   // A late metrics reply must not begin a capture after viewers have resumed.
   if (Date.now() >= deadline) throw snapshotTimedOut();
   const scale = Math.min(1, MAX_SCREENSHOT_WIDTH / (viewport.width * renderScale));
-  const state = refsFor(input.page);
-  invalidateRefs(input.page);
+  const state = beginSnapshot(input.page);
   const generation = state.generation;
   const { readers, read } = await track("frames", () => openReaders(input.page, input.cdp));
   const before = await track("frames", () => read());
@@ -850,6 +866,46 @@ const capture = async (
       : { mimeType: "image/png" as const, data, ...pngSize(data) },
     ...(full !== undefined ? { fullScreenshot: { data: full, ...pngSize(full) } } : {}),
   };
+};
+
+export const stagehandTree = async (
+  page: Page,
+  cdp: CDPSession,
+  includeIframes: boolean,
+  captureTree: (includeIframes: boolean) => Promise<string>,
+) => {
+  const state = beginSnapshot(page, includeIframes);
+  const generation = state.generation;
+  const { read } = await openReaders(page, cdp);
+  const before = await read();
+  const includeFrames = includeIframes && before.every((values) => values !== undefined);
+  const tree = await captureTree(includeFrames);
+  const after = await read(before);
+  if (
+    generation !== state.generation ||
+    after.some(
+      (values, index) => values && JSON.stringify(values) !== JSON.stringify(before[index]),
+    )
+  )
+    throw pageChanged();
+  if (includeFrames && after.some((values) => values === undefined)) throw frameUnanswered();
+  const masked = dottedPattern(after.flatMap((values) => values ?? []));
+  const redacted = withoutTreeDataPayloads(tree);
+  const lines: string[] = [];
+  let length = 0;
+  for (const line of redacted.split("\n")) {
+    const target = /^(\s*)\[(\d+-\d+)\]/.exec(line);
+    const body = target ? line.slice(target[0].length) : line;
+    const clean = masked ? body.replace(masked, MASKED_VALUE) : body;
+    const nativeRef = target?.[2];
+    const ref = nativeRef ? `t3-${generation}-${nativeRef}` : undefined;
+    const safe = ref ? `${target?.[1] ?? ""}[${ref}]${clean}` : clean;
+    if (length + safe.length > MAX_VISIBLE_TEXT_LENGTH) break;
+    if (nativeRef && ref) state.refs.set(ref, nativeRef);
+    lines.push(safe);
+    length += safe.length + 1;
+  }
+  return lines.join("\n");
 };
 
 /** Snapshots begun per page; observers' snapshots aren't queued, so two can overlap. */
@@ -1224,7 +1280,12 @@ const UNRESPONSIVE_SCRIPT_PROBE_MS = 1_000;
  * A same-site navigation reuses the renderer, so it never commits while a page script holds it.
  * Call before starting the navigation: Chrome does not deliver a terminate once one is pending.
  */
-export const stopUnresponsiveScript = async (cdp: CDPSession, budgetMs = Infinity) => {
+export const stopUnresponsiveScript = async (
+  cdp: CDPSession,
+  canStop: () => boolean,
+  budgetMs = Infinity,
+) => {
+  if (!canStop()) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const answered = cdp.send("Runtime.evaluate", { expression: "0" }).then(
     () => true,
@@ -1235,7 +1296,7 @@ export const stopUnresponsiveScript = async (cdp: CDPSession, budgetMs = Infinit
   });
   const responsive = await Promise.race([answered, expired]).finally(() => clearTimeout(timer));
   // Not awaited: a renderer blocked on something other than script may never acknowledge it.
-  if (!responsive) void cdp.send("Runtime.terminateExecution").catch(constVoid);
+  if (!responsive && canStop()) void cdp.send("Runtime.terminateExecution").catch(constVoid);
 };
 
 /** Terminate expired page scripts so a hung expression cannot block the tab's control queue. */
@@ -1358,6 +1419,9 @@ export const parseNetError = (errorText: string) => {
   return { description, code: NET_ERROR_CODES[description] ?? -2 };
 };
 
+/** How long a recorded agent cursor eases toward its target; actions wait for it before dispatching. */
+export const RECORDING_CURSOR_GLIDE_MS = 300;
+
 export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => `(() => {
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d");
@@ -1376,8 +1440,14 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
   let scale = 1;
   let offsetX = 0;
   let offsetY = 0;
+  const cursorAt = (now) => {
+    const t = Math.min(1, Math.max(0, (now - cursor.at) / ${RECORDING_CURSOR_GLIDE_MS}));
+    const eased = 1 - (1 - t) ** 3;
+    return { x: cursor.fromX + (cursor.x - cursor.fromX) * eased, y: cursor.fromY + (cursor.y - cursor.fromY) * eased };
+  };
   const paint = () => {
     if (!frame) return;
+    const now = performance.now();
     const fit = Math.min(canvas.width / frame.width, canvas.height / frame.height);
     const width = frame.width * fit;
     const height = frame.height * fit;
@@ -1390,8 +1460,8 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
     context.drawImage(frame, offsetX, offsetY, width, height);
     scale = (width / frame.width) * frame.cssScale;
     if (ring) {
-      const age = (performance.now() - ring.at) / 400;
-      if (age < 1) {
+      const age = (now - ring.at) / 400;
+      if (age >= 0 && age < 1) {
         context.beginPath();
         context.arc(offsetX + ring.x * scale, offsetY + ring.y * scale, (8 + 18 * age) * scale, 0, Math.PI * 2);
         context.strokeStyle = "rgba(59,130,246," + (0.9 * (1 - age)) + ")";
@@ -1402,8 +1472,9 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
     if (cursor) {
       // The agent cursor (lucide MousePointer2, as in the live panel), never the human arrow.
       const s = 20 / 24 * scale;
+      const point = cursorAt(now);
       context.save();
-      context.translate(offsetX + cursor.x * scale - 2 * scale, offsetY + cursor.y * scale - 2 * scale);
+      context.translate(offsetX + point.x * scale - 2 * scale, offsetY + point.y * scale - 2 * scale);
       context.scale(s, s);
       context.lineWidth = 2;
       context.lineJoin = "round";
@@ -1466,9 +1537,12 @@ export const recordingEncoderScript = (frameRate: BrowserRecordingFrameRate) => 
     },
     cursor(x, y, click) {
       if (tooLarge) return;
-      cursor = { x, y };
+      const now = performance.now();
+      // The idle repaint animates the glide; a retarget eases on from wherever the cursor is.
+      const from = cursor ? cursorAt(now) : { x, y };
+      if (!cursor || cursor.x !== x || cursor.y !== y) cursor = { fromX: from.x, fromY: from.y, x, y, at: now };
       if (click) {
-        ring = { x, y, at: performance.now() };
+        ring = { x, y, at: Math.max(now, cursor.at + ${RECORDING_CURSOR_GLIDE_MS}) };
         clearInterval(ringTimer);
         ringTimer = setInterval(() => {
           paint();
